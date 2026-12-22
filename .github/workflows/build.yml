@@ -1,0 +1,545 @@
+name: build
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build (leave empty for latest stable)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ppsspp-android-build
+  cancel-in-progress: false
+
+jobs:
+  check-release:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      should_build: ${{ steps.release.outputs.should_build }}
+
+    steps:
+      - name: Determine release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_TAG: ${{ inputs.release_tag }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$MANUAL_TAG" ]; then
+            TAG="$MANUAL_TAG"
+          else
+            TAG=$(gh api \
+              repos/hrydgard/ppsspp/releases/latest \
+              --jq '.tag_name')
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "Unable to determine upstream release."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+
+          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Invalid release version: $VERSION"
+            exit 1
+          fi
+
+          if gh release view "$TAG" \
+            --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG has already been published in $RELEASE_REPOSITORY."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.flavour.name }}
+    needs: check-release
+    if: needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        flavour:
+          - name: Legacy
+            id: legacy
+            task: assembleLegacyRelease
+            apk_prefix: PPSSPP-Legacy
+
+          - name: Normal
+            id: normal
+            task: assembleNormalRelease
+            apk_prefix: PPSSPP-Normal
+
+          - name: VR
+            id: vr
+            task: assembleVRRelease
+            apk_prefix: PPSSPP-VR
+
+          - name: Gold
+            id: gold
+            task: assembleGoldRelease
+            apk_prefix: PPSSPP-Gold
+
+    steps:
+      - name: Checkout PPSSPP source
+        uses: actions/checkout@v7
+        with:
+          repository: hrydgard/PPSSPP
+          ref: ${{ needs.check-release.outputs.tag }}
+          path: ppsspp
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply F-Droid source preparation
+        working-directory: ppsspp
+        run: |
+          set -euo pipefail
+
+          sed -i '/foojay/d' \
+            settings.gradle.kts \
+            ext/oboe/apps/OboeTester/settings.gradle
+
+          rm -rf \
+            pspautotests \
+            UWP \
+            Windows \
+            macOS \
+            ios
+
+      - name: Enable ABI split APKs
+        working-directory: ppsspp
+        run: |
+          set -euo pipefail
+
+          GRADLE_FILE="android/build.gradle.kts"
+
+          if [ ! -f "$GRADLE_FILE" ]; then
+            echo "PPSSPP Android Gradle configuration not found: $GRADLE_FILE"
+            exit 1
+          fi
+
+          MARKER="// GITHUB_ACTIONS_ABI_SPLITS"
+
+          if grep -Fq "$MARKER" "$GRADLE_FILE"; then
+            echo "ABI split configuration marker already exists."
+            exit 1
+          fi
+
+          cat >> "$GRADLE_FILE" <<'KOTLIN'
+
+          // GITHUB_ACTIONS_ABI_SPLITS
+
+          // Derive supported ABIs directly from upstream Gradle configuration.
+          val ppssppSupportedAbis = (
+              android.defaultConfig.ndk.abiFilters +
+              android.productFlavors.flatMap { flavor ->
+                  flavor.ndk.abiFilters
+              }
+          ).distinct().sorted()
+
+          check(ppssppSupportedAbis.isNotEmpty()) {
+              "No supported Android ABIs found in PPSSPP Gradle configuration."
+          }
+
+          android {
+              splits {
+                  abi {
+                      isEnable = true
+                      reset()
+                      include(*ppssppSupportedAbis.toTypedArray())
+                      isUniversalApk = true
+                  }
+              }
+          }
+          KOTLIN
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android signing
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ANDROID_KEY_ALIAS" ] ||
+             [ -z "$ANDROID_KEYSTORE_BASE64" ] ||
+             [ -z "$ANDROID_KEY_PASSWORD" ] ||
+             [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "Missing Android signing secrets."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/ppsspp-release.keystore"
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" \
+            | base64 --decode > "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "Failed to decode Android keystore."
+            exit 1
+          fi
+
+      - name: Build Android APK
+        working-directory: ppsspp
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/ppsspp-release.keystore
+          GRADLE_TASK: ${{ matrix.flavour.task }}
+        run: |
+          set -euo pipefail
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            -PRELEASE_STORE_FILE="$ANDROID_KEYSTORE_PATH" \
+            -PRELEASE_STORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD" \
+            -PRELEASE_KEY_ALIAS="$ANDROID_KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$ANDROID_KEY_PASSWORD" \
+            ":android:$GRADLE_TASK"
+
+      - name: Collect APKs
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          FLAVOUR_DIR: ${{ matrix.flavour.id }}
+          APK_PREFIX: ${{ matrix.flavour.apk_prefix }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          APK_DIR="ppsspp/android/build/outputs/apk/${FLAVOUR_DIR}/release"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "APK output directory not found: $APK_DIR"
+            exit 1
+          fi
+
+          mapfile -t APKS < <(
+            find "$APK_DIR" \
+              -maxdepth 1 \
+              -type f \
+              -name '*.apk' \
+              ! -name '*-universal-release.apk' \
+              | sort
+          )
+
+          mapfile -t UNIVERSAL_APKS < <(
+            find "$APK_DIR" \
+              -maxdepth 1 \
+              -type f \
+              -name '*-universal-release.apk' \
+              | sort
+          )
+
+          APKS+=("${UNIVERSAL_APKS[@]}")
+
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "No APKs found for $FLAVOUR_DIR."
+            exit 1
+          fi
+
+          declare -A SEEN_ABI_SETS=()
+          declare -A SEEN_HASHES=()
+
+          COLLECTED=0
+          SKIPPED=0
+
+          for APK in "${APKS[@]}"; do
+            APK_FILENAME=$(basename "$APK")
+
+            if [ ! -s "$APK" ]; then
+              echo "APK is empty: $APK"
+              exit 1
+            fi
+
+            mapfile -t ABIS < <(
+              unzip -Z1 "$APK" \
+                | awk -F/ '
+                    $1 == "lib" &&
+                    NF == 3 &&
+                    $3 ~ /\.so$/ {
+                      print $2
+                    }
+                  ' \
+                | sort -u
+            )
+
+            if [ "${#ABIS[@]}" -eq 0 ]; then
+              echo "Skipping $APK_FILENAME: no native libraries found."
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+
+            for ABI in "${ABIS[@]}"; do
+              if [[ ! "$ABI" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+                echo "Invalid ABI directory found in $APK_FILENAME: $ABI"
+                exit 1
+              fi
+            done
+
+            ABI_SET=$(IFS=,; echo "${ABIS[*]}")
+
+            APK_HASH=$(sha256sum "$APK" | cut -d' ' -f1)
+
+            if [[ -n "${SEEN_HASHES[$APK_HASH]+x}" ]]; then
+              echo "Skipping identical APK: $APK_FILENAME"
+              continue
+            fi
+
+            SEEN_HASHES[$APK_HASH]=1
+
+            if [[ -n "${SEEN_ABI_SETS[$ABI_SET]+x}" ]]; then
+              echo "Skipping duplicate ABI coverage: $APK_FILENAME"
+              echo "ABI set: $ABI_SET"
+              continue
+            fi
+
+            SEEN_ABI_SETS[$ABI_SET]=1
+
+            if [ "${#ABIS[@]}" -eq 1 ]; then
+              APK_ABI="${ABIS[0]}"
+            else
+              APK_ABI="universal"
+            fi
+
+            DESTINATION="dist/${APK_PREFIX}_${RELEASE_VERSION}_${APK_ABI}.apk"
+
+            if [ -e "$DESTINATION" ]; then
+              echo "Duplicate destination filename: $DESTINATION"
+              exit 1
+            fi
+
+            cp "$APK" "$DESTINATION"
+
+            if [ ! -s "$DESTINATION" ]; then
+              echo "Failed to collect APK: $DESTINATION"
+              exit 1
+            fi
+
+            echo "Collected: $DESTINATION"
+            echo "ABIs: $ABI_SET"
+
+            COLLECTED=$((COLLECTED + 1))
+          done
+
+          if [ "$COLLECTED" -eq 0 ]; then
+            echo "No valid APKs were collected for $FLAVOUR_DIR."
+            echo "Skipped APKs: $SKIPPED"
+            exit 1
+          fi
+
+          echo "APK collection completed for $FLAVOUR_DIR."
+          echo "Collected: $COLLECTED"
+          echo "Skipped (no native libraries): $SKIPPED"
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ppsspp-apk-${{ matrix.flavour.id }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - check-release
+      - build
+    if: needs.check-release.outputs.should_build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download APK artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ppsspp-apk-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release APK collection
+        run: |
+          set -euo pipefail
+
+          mapfile -t APKS < <(
+            find dist \
+              -maxdepth 1 \
+              -type f \
+              -name '*.apk' \
+              | sort
+          )
+
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "No APKs were downloaded."
+            exit 1
+          fi
+
+          for APK in "${APKS[@]}"; do
+            if [ ! -s "$APK" ]; then
+              echo "Empty APK: $APK"
+              exit 1
+            fi
+          done
+
+      - name: Extract upstream release changelog
+        env:
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          README_URL="https://raw.githubusercontent.com/hrydgard/ppsspp/refs/tags/${RELEASE_TAG}/README.md"
+
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            "$README_URL" \
+            --output "$RUNNER_TEMP/README.md"
+
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          readme = Path(
+              os.environ["RUNNER_TEMP"]
+          ) / "README.md"
+
+          lines = readme.read_text(encoding="utf-8").splitlines()
+
+          heading = re.compile(
+              rf"^What's new in v?{re.escape(version)}\s*$"
+          )
+
+          start = None
+
+          for index, line in enumerate(lines):
+              if heading.fullmatch(line.strip()):
+                  start = index + 1
+                  break
+
+          if start is None:
+              raise SystemExit(
+                  f"Changelog heading not found for {version}."
+              )
+
+          while start < len(lines) and (
+              not lines[start].strip()
+              or re.fullmatch(r"-{3,}", lines[start].strip())
+          ):
+              start += 1
+
+          end = len(lines)
+
+          for index in range(start, len(lines)):
+              if re.match(
+                  r"^What's new in v?\S+\s*$",
+                  lines[index].strip()
+              ):
+                  end = index
+                  break
+
+          changelog = "\n".join(lines[start:end]).strip()
+
+          if not changelog:
+              raise SystemExit(
+                  f"Empty changelog for {version}."
+              )
+
+          changelog = re.sub(
+              r"(?<!\!)\[#(\d+)\](?!\()",
+              r"[#\1](https://github.com/hrydgard/ppsspp/issues/\1)",
+              changelog
+          )
+
+          output = Path("dist/release-notes.md")
+          output.write_text(
+              changelog + "\n",
+              encoding="utf-8"
+          )
+
+          print(f"Extracted changelog for {version}.")
+          print(f"Output: {output}")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          gh release create "$RELEASE_TAG" \
+            dist/*.apk \
+            --repo "$RELEASE_REPOSITORY" \
+            --title "$RELEASE_TAG" \
+            --notes-file dist/release-notes.md
+
+  cleanup:
+    name: Delete temporary build artifacts
+    needs:
+      - check-release
+      - build
+      - publish
+    if: always() && needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Delete workflow artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_IDS=$(gh api \
+            "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --paginate \
+            --jq '.artifacts[]
+              | select(.name | startswith("ppsspp-apk-"))
+              | .id')
+
+          if [ -z "$ARTIFACT_IDS" ]; then
+            exit 0
+          fi
+
+          while IFS= read -r ARTIFACT_ID; do
+            [ -z "$ARTIFACT_ID" ] && continue
+
+            gh api \
+              --method DELETE \
+              "repos/$REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          done <<< "$ARTIFACT_IDS"
